@@ -113,6 +113,8 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
                    cfg: AdvTGDConfig):
     nan_stats = {"terms": 0, "lpips": 0, "backward": 0, "grads": 0, "skipped_steps": 0, "max_consec": 0}
     consec_skips, TEMP_DISABLE_LPIPS_STEPS = 0, 0
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()   # so [STATS] peak_allocated_gb is this pair's training peak
 
     out_dir_suffix = spec['out_id']
     out_dir = os.path.join(base_out_dir, out_dir_suffix)
@@ -123,7 +125,11 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
     # ---- LoRA Setup ----
     lora_cfg = LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, target_modules=cfg.lora_targets,
                           lora_dropout=cfg.lora_dropout, bias="none")
-    unet = get_peft_model(copy.deepcopy(unet_base), lora_cfg).to(cfg.device)
+    unet_copy = copy.deepcopy(unet_base)   # on the CPU when cfg.unet_base_on_cpu; moved to the GPU below
+    if cfg.unet_grad_ckpt:
+        # diffusers 0.31 checkpoints only when the module is in train mode; unet.train() follows.
+        unet_copy.enable_gradient_checkpointing()
+    unet = get_peft_model(unet_copy, lora_cfg).to(cfg.device)
     unet.train()
     trainable = [p for p in unet.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=cfg.lr)
@@ -260,6 +266,7 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
     t_fixed = max(0, min(t_enc - 1, int(cfg.t_fixed_frac * t_enc))) if cfg.use_fixed_t else None
 
     stall_triggers, last_logged_cos_tgt = 0, -1.0
+    vis_checks = 0
     step_history = []
     id_gain, dir_gain, src_gain = 1.0, 1.0, 1.0
 
@@ -353,7 +360,12 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
         else:
             L_eps = F.mse_loss(pred, noise)
 
-        rec_vis = torch.nan_to_num(vae.decode(x0_pred_blended / sf).sample.to(torch.float32), nan=0.0).detach()
+        if cfg.reuse_rec_for_vis:
+            # Same latent as rec_for_fr. The extra clamp(-1, 1) does not change the saved PNG:
+            # tensor_to_pil clamps (x*0.5+0.5) to [0, 1], which is the same as clamping x to [-1, 1].
+            rec_vis = rec_for_fr.detach()
+        else:
+            rec_vis = torch.nan_to_num(vae.decode(x0_pred_blended / sf).sample.to(torch.float32), nan=0.0).detach()
         in_img = augs[0]
         L_bg_mse = F.mse_loss(in_img * (1.0 - soft_img_mask).expand_as(src_img).detach(),
                               src_img * (1.0 - soft_img_mask).expand_as(
@@ -373,10 +385,12 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
                     lp = lpips_fn(in_m_small.to(torch.float32), src_m_small.to(torch.float32))
                 L_lpips = lp.mean()
                 if not torch.isfinite(L_lpips): raise FloatingPointError()
-            except Exception:
+            except Exception as e:
                 nan_stats["lpips"] += 1
                 nan_stats["skipped_steps"] += 1
                 consec_skips += 1
+                nan_stats.setdefault("skipped_at", []).append([step, "lpips"])
+                nan_stats["lpips_error"] = f"{type(e).__name__}: {str(e)[:200]}"
                 TEMP_DISABLE_LPIPS_STEPS = max(TEMP_DISABLE_LPIPS_STEPS, 10)
                 optimizer.zero_grad(set_to_none=True)
                 continue
@@ -430,11 +444,13 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
             optimizer.step()
             scheduler.step()
             consec_skips = 0
-        except Exception:
+        except Exception as e:
             nan_stats["backward"] += 1
             nan_stats["skipped_steps"] += 1
             consec_skips += 1
             nan_stats["max_consec"] = max(nan_stats["max_consec"], consec_skips)
+            nan_stats.setdefault("skipped_at", []).append([step, "backward"])
+            nan_stats["backward_error"] = f"{type(e).__name__}: {str(e)[:200]}"
             optimizer.zero_grad(set_to_none=True)
             continue
 
@@ -456,7 +472,22 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
                               'cos(avg)': f"{avg_cos_tgt.item():.3f}"})
 
         if (cfg.save_every > 0 and step % cfg.save_every == 0) or step + 1 == cfg.num_steps:
+            if cfg.reuse_rec_for_vis and cfg.check_vis_identical and (vis_checks == 0 or step + 1 == cfg.num_steps):
+                # Reference = the old second decode, run without a graph (after backward, so it adds little).
+                with torch.no_grad():
+                    ref = torch.nan_to_num(vae.decode(x0_pred_blended.detach() / sf).sample.to(torch.float32), nan=0.0)
+                a, b = np.asarray(tensor_to_pil(rec_vis)), np.asarray(tensor_to_pil(ref))
+                pbar.write(f"[VIS-CHECK] step {step}: identical={bool(np.array_equal(a, b))} "
+                           f"pixels_differing={int((a != b).any(axis=-1).sum())} "
+                           f"max_abs_float={(rec_vis - ref.clamp(-1, 1)).abs().max().item():.3g}")
+                vis_checks += 1
             tensor_to_pil(rec_vis).save(os.path.join(out_dir, f"step_{step:06d}.png"))
+
+    # Logging only: skipped steps were counted but never reported, so a backward-pass
+    # failure (e.g. CUDA OOM, caught above) could pass unnoticed.
+    peak_gb = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+    print(f"[STATS] {out_dir_suffix}: " + json.dumps({**nan_stats, "peak_allocated_gb": round(peak_gb, 2)}),
+          flush=True)
 
 
 # ---------------- Re-evaluation ----------------
@@ -579,10 +610,27 @@ def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDCo
 
 # ---------------- Pipeline Execution ----------------
 def run_adv_tgd(run_ablation=False, train_frs=None, victim=None, manifest="pairs_manifest_updated.json",
-                tag="", select_by="victim", max_pairs=None):
+                tag="", select_by="victim", max_pairs=None, cfg_overrides=None):
     print(f"\n[INFO] Starting Adv-TGD Pipeline (Ablation Mode: {run_ablation})...")
     RUN_ID = "ccs_eval"
     base_cfg = AdvTGDConfig()
+
+    # --set KEY=VALUE overrides for bool/int/float/str config fields (e.g. the memory flags).
+    for kv in cfg_overrides or []:
+        key, _, val = kv.partition("=")
+        if not hasattr(base_cfg, key):
+            raise ValueError(f"--set: unknown config field '{key}'")
+        cur = getattr(base_cfg, key)
+        if isinstance(cur, bool):
+            if val.lower() not in ("true", "false", "1", "0"):
+                raise ValueError(f"--set {key}: expected true/false, got '{val}'")
+            val = val.lower() in ("true", "1")
+        elif isinstance(cur, (int, float, str)):
+            val = type(cur)(val)
+        else:
+            raise ValueError(f"--set supports bool/int/float/str fields only, not '{key}'")
+        setattr(base_cfg, key, val)
+        print(f"[INFO] Config override: {key} = {val!r}")
 
     # Optional command-line overrides. Defaults keep the config.py behaviour.
     if train_frs:
@@ -620,8 +668,21 @@ def run_adv_tgd(run_ablation=False, train_frs=None, victim=None, manifest="pairs
         base_cfg.device).eval().requires_grad_(False)
     vae = AutoencoderKL.from_pretrained(base_cfg.model_id, subfolder="vae").to(base_cfg.device).eval().requires_grad_(
         False)
-    unet_base = UNet2DConditionModel.from_pretrained(base_cfg.model_id, subfolder="unet").to(
-        base_cfg.device).eval().requires_grad_(False)
+    if base_cfg.vae_grad_ckpt:
+        # diffusers 0.31 Decoder checkpoints only when self.training is True, so eval mode would make
+        # enable_gradient_checkpointing() a no-op. Train mode changes only Dropout/BatchNorm; refuse if the
+        # decoder has any, so the decoded image stays identical.
+        active = [n for n, m in vae.decoder.named_modules()
+                  if (isinstance(m, torch.nn.Dropout) and m.p > 0) or isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
+        if active:
+            raise RuntimeError(f"vae_grad_ckpt: decoder has train-mode-dependent modules: {active[:5]}")
+        vae.enable_gradient_checkpointing()
+        vae.decoder.train()
+        print(f"[INFO] VAE decoder checkpointing: training={vae.decoder.training} "
+              f"gradient_checkpointing={vae.decoder.gradient_checkpointing}")
+    unet_base = UNet2DConditionModel.from_pretrained(base_cfg.model_id, subfolder="unet").eval().requires_grad_(False)
+    if not base_cfg.unet_base_on_cpu:
+        unet_base = unet_base.to(base_cfg.device)
     noise_scheduler = DDPMScheduler.from_pretrained(base_cfg.model_id, subfolder="scheduler")
     alphas_cumprod = noise_scheduler.alphas_cumprod.to(base_cfg.device)
 
@@ -770,6 +831,9 @@ if __name__ == "__main__":
     parser.add_argument("--select-by", default="victim", choices=["victim", "surrogate"],
                         help="Step selection: 'victim' (default) or 'surrogate' (victim queried once per pair).")
     parser.add_argument("--max-pairs", type=int, default=None, help="Only use the first N pairs.")
+    parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                        help="Override AdvTGDConfig fields, e.g. --set reuse_rec_for_vis=true unet_base_on_cpu=true")
     args = parser.parse_args()
     run_adv_tgd(run_ablation=args.ablation, train_frs=args.train_frs, victim=args.victim,
-                manifest=args.manifest, tag=args.tag, select_by=args.select_by, max_pairs=args.max_pairs)
+                manifest=args.manifest, tag=args.tag, select_by=args.select_by, max_pairs=args.max_pairs,
+                cfg_overrides=args.set)

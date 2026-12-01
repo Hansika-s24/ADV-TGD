@@ -60,6 +60,13 @@ class AdvTGDConfig:
     save_every: int = 1
     save_lora: bool = False
 
+    # --- GPU memory options (all False = original behaviour; set with main.py --set KEY=VALUE) ---
+    reuse_rec_for_vis: bool = False    # step images from rec_for_fr.detach() instead of a 2nd grad-enabled VAE decode
+    check_vis_identical: bool = False  # with reuse_rec_for_vis: compare to a no-grad decode on the first and last saved step
+    unet_base_on_cpu: bool = False     # keep the shared base UNet on the CPU; only the per-pair LoRA copy goes to the GPU
+    unet_grad_ckpt: bool = False       # gradient checkpointing in the per-pair UNet
+    vae_grad_ckpt: bool = False        # gradient checkpointing in the VAE decoder (puts only the decoder in train mode)
+
     # --- LoRA ---
     lora_r: int = 16
     lora_alpha: int = 128
