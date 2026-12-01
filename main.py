@@ -301,7 +301,11 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
         pred = unet(noisy_lat, t, encoder_hidden_states=text_embeds).sample
 
         a_t = alphas_cumprod[t].view(-1, 1, 1, 1)
-        x0_pred = (noisy_lat - (1 - a_t).sqrt() * pred) / a_t.sqrt()
+        if cfg.v_prediction:
+            # Eq. (7) for a v-prediction UNet: x0 = sqrt(a_t) * x_t - sqrt(1 - a_t) * v
+            x0_pred = a_t.sqrt() * noisy_lat - (1 - a_t).sqrt() * pred
+        else:
+            x0_pred = (noisy_lat - (1 - a_t).sqrt() * pred) / a_t.sqrt()
         x0_pred_blended = x0_pred if latent_mask is None else (src_lat * (1 - latent_mask) + x0_pred * latent_mask)
 
         rec_for_fr = torch.nan_to_num(vae.decode(x0_pred_blended / sf).sample.to(torch.float32), nan=0.0).clamp(-1, 1)
@@ -354,11 +358,14 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
                 dim=1) - src_margin_dynamic).mean() for frk in chosen]
         L_src = torch.stack(src_terms).mean() if src_terms else torch.tensor(0.0, device=cfg.device)
 
+        # Diffusion loss target: the noise (epsilon-prediction) or v = sqrt(a_t) * noise - sqrt(1 - a_t) * x0.
+        # No extra random draws either way, so the RNG stream is the same with the flag on or off.
+        diff_target = (a_t.sqrt() * noise - (1 - a_t).sqrt() * src_lat) if cfg.v_prediction else noise
         if latent_mask is not None:
-            L_eps = (F.mse_loss(pred, noise, reduction='none') * latent_mask).sum() / (
+            L_eps = (F.mse_loss(pred, diff_target, reduction='none') * latent_mask).sum() / (
                         latent_mask.sum() * pred.shape[1] + 1e-8)
         else:
-            L_eps = F.mse_loss(pred, noise)
+            L_eps = F.mse_loss(pred, diff_target)
 
         if cfg.reuse_rec_for_vis:
             # Same latent as rec_for_fr. The extra clamp(-1, 1) does not change the saved PNG:

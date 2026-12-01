@@ -55,6 +55,7 @@ class AdvTGDConfig:
     strength_train: float = 0.40
     use_fixed_t: bool = True
     t_fixed_frac: float = 0.6
+    v_prediction: bool = False         # treat the UNet output as v (SD2.1 scheduler: prediction_type=v_prediction); False = epsilon (original)
 
     log_every: int = 5
     save_every: int = 1
