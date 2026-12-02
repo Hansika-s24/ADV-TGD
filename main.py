@@ -113,6 +113,8 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
                    cfg: AdvTGDConfig):
     nan_stats = {"terms": 0, "lpips": 0, "backward": 0, "grads": 0, "skipped_steps": 0, "max_consec": 0}
     consec_skips, TEMP_DISABLE_LPIPS_STEPS = 0, 0
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()   # so [STATS] peak_allocated_gb is this pair's training peak
 
     out_dir_suffix = spec['out_id']
     out_dir = os.path.join(base_out_dir, out_dir_suffix)
@@ -123,7 +125,11 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
     # ---- LoRA Setup ----
     lora_cfg = LoraConfig(r=cfg.lora_r, lora_alpha=cfg.lora_alpha, target_modules=cfg.lora_targets,
                           lora_dropout=cfg.lora_dropout, bias="none")
-    unet = get_peft_model(copy.deepcopy(unet_base), lora_cfg).to(cfg.device)
+    unet_copy = copy.deepcopy(unet_base)   # on the CPU when cfg.unet_base_on_cpu; moved to the GPU below
+    if cfg.unet_grad_ckpt:
+        # diffusers 0.31 checkpoints only when the module is in train mode; unet.train() follows.
+        unet_copy.enable_gradient_checkpointing()
+    unet = get_peft_model(unet_copy, lora_cfg).to(cfg.device)
     unet.train()
     trainable = [p for p in unet.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=cfg.lr)
@@ -260,6 +266,7 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
     t_fixed = max(0, min(t_enc - 1, int(cfg.t_fixed_frac * t_enc))) if cfg.use_fixed_t else None
 
     stall_triggers, last_logged_cos_tgt = 0, -1.0
+    vis_checks = 0
     step_history = []
     id_gain, dir_gain, src_gain = 1.0, 1.0, 1.0
 
@@ -294,7 +301,11 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
         pred = unet(noisy_lat, t, encoder_hidden_states=text_embeds).sample
 
         a_t = alphas_cumprod[t].view(-1, 1, 1, 1)
-        x0_pred = (noisy_lat - (1 - a_t).sqrt() * pred) / a_t.sqrt()
+        if cfg.v_prediction:
+            # Eq. (7) for a v-prediction UNet: x0 = sqrt(a_t) * x_t - sqrt(1 - a_t) * v
+            x0_pred = a_t.sqrt() * noisy_lat - (1 - a_t).sqrt() * pred
+        else:
+            x0_pred = (noisy_lat - (1 - a_t).sqrt() * pred) / a_t.sqrt()
         x0_pred_blended = x0_pred if latent_mask is None else (src_lat * (1 - latent_mask) + x0_pred * latent_mask)
 
         rec_for_fr = torch.nan_to_num(vae.decode(x0_pred_blended / sf).sample.to(torch.float32), nan=0.0).clamp(-1, 1)
@@ -347,13 +358,21 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
                 dim=1) - src_margin_dynamic).mean() for frk in chosen]
         L_src = torch.stack(src_terms).mean() if src_terms else torch.tensor(0.0, device=cfg.device)
 
+        # Diffusion loss target: the noise (epsilon-prediction) or v = sqrt(a_t) * noise - sqrt(1 - a_t) * x0.
+        # No extra random draws either way, so the RNG stream is the same with the flag on or off.
+        diff_target = (a_t.sqrt() * noise - (1 - a_t).sqrt() * src_lat) if cfg.v_prediction else noise
         if latent_mask is not None:
-            L_eps = (F.mse_loss(pred, noise, reduction='none') * latent_mask).sum() / (
+            L_eps = (F.mse_loss(pred, diff_target, reduction='none') * latent_mask).sum() / (
                         latent_mask.sum() * pred.shape[1] + 1e-8)
         else:
-            L_eps = F.mse_loss(pred, noise)
+            L_eps = F.mse_loss(pred, diff_target)
 
-        rec_vis = torch.nan_to_num(vae.decode(x0_pred_blended / sf).sample.to(torch.float32), nan=0.0).detach()
+        if cfg.reuse_rec_for_vis:
+            # Same latent as rec_for_fr. The extra clamp(-1, 1) does not change the saved PNG:
+            # tensor_to_pil clamps (x*0.5+0.5) to [0, 1], which is the same as clamping x to [-1, 1].
+            rec_vis = rec_for_fr.detach()
+        else:
+            rec_vis = torch.nan_to_num(vae.decode(x0_pred_blended / sf).sample.to(torch.float32), nan=0.0).detach()
         in_img = augs[0]
         L_bg_mse = F.mse_loss(in_img * (1.0 - soft_img_mask).expand_as(src_img).detach(),
                               src_img * (1.0 - soft_img_mask).expand_as(
@@ -373,10 +392,12 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
                     lp = lpips_fn(in_m_small.to(torch.float32), src_m_small.to(torch.float32))
                 L_lpips = lp.mean()
                 if not torch.isfinite(L_lpips): raise FloatingPointError()
-            except Exception:
+            except Exception as e:
                 nan_stats["lpips"] += 1
                 nan_stats["skipped_steps"] += 1
                 consec_skips += 1
+                nan_stats.setdefault("skipped_at", []).append([step, "lpips"])
+                nan_stats["lpips_error"] = f"{type(e).__name__}: {str(e)[:200]}"
                 TEMP_DISABLE_LPIPS_STEPS = max(TEMP_DISABLE_LPIPS_STEPS, 10)
                 optimizer.zero_grad(set_to_none=True)
                 continue
@@ -430,11 +451,13 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
             optimizer.step()
             scheduler.step()
             consec_skips = 0
-        except Exception:
+        except Exception as e:
             nan_stats["backward"] += 1
             nan_stats["skipped_steps"] += 1
             consec_skips += 1
             nan_stats["max_consec"] = max(nan_stats["max_consec"], consec_skips)
+            nan_stats.setdefault("skipped_at", []).append([step, "backward"])
+            nan_stats["backward_error"] = f"{type(e).__name__}: {str(e)[:200]}"
             optimizer.zero_grad(set_to_none=True)
             continue
 
@@ -456,21 +479,58 @@ def train_one_pair(spec, base_out_dir, fr_ensemble, tokenizer, text_encoder,
                               'cos(avg)': f"{avg_cos_tgt.item():.3f}"})
 
         if (cfg.save_every > 0 and step % cfg.save_every == 0) or step + 1 == cfg.num_steps:
+            if cfg.reuse_rec_for_vis and cfg.check_vis_identical and (vis_checks == 0 or step + 1 == cfg.num_steps):
+                # Reference = the old second decode, run without a graph (after backward, so it adds little).
+                with torch.no_grad():
+                    ref = torch.nan_to_num(vae.decode(x0_pred_blended.detach() / sf).sample.to(torch.float32), nan=0.0)
+                a, b = np.asarray(tensor_to_pil(rec_vis)), np.asarray(tensor_to_pil(ref))
+                pbar.write(f"[VIS-CHECK] step {step}: identical={bool(np.array_equal(a, b))} "
+                           f"pixels_differing={int((a != b).any(axis=-1).sum())} "
+                           f"max_abs_float={(rec_vis - ref.clamp(-1, 1)).abs().max().item():.3g}")
+                vis_checks += 1
             tensor_to_pil(rec_vis).save(os.path.join(out_dir, f"step_{step:06d}.png"))
+
+    # Logging only: skipped steps were counted but never reported, so a backward-pass
+    # failure (e.g. CUDA OOM, caught above) could pass unnoticed.
+    peak_gb = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0.0
+    print(f"[STATS] {out_dir_suffix}: " + json.dumps({**nan_stats, "peak_allocated_gb": round(peak_gb, 2)}),
+          flush=True)
 
 
 # ---------------- Re-evaluation ----------------
 @torch.no_grad()
-def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDConfig, topk_blend: int = 50):
+def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDConfig, topk_blend: int = 50,
+                                 victim_name=None, select_by: str = "victim"):
+    """Pick the best saved step for one pair.
+
+    fr_ensemble : list of FR dicts. The victim is `victim_name` (default: first entry); the rest are
+                  the surrogate members, whose cosines are reported next to the victim's.
+    select_by   : "victim"    (default) rank/select steps using the victim's cosine.
+                  "surrogate" rank/select using the members only; the victim is queried exactly once,
+                              on the final image, just to report its score.
+    The returned `victim_queries` counts victim forward passes on adversarial candidate images
+    (the clean target embedding is not counted).
+    """
     pair_dir, original_src_path, original_tgt_path = pair_info['out_dir'], pair_info['src_path'], pair_info['tgt_path']
     processor = FaceProcessor(fa_model, cfg)
+    err = {"status": "Error", "cos_tgt_final": {}, "psnr_final": 0.0, "ssim_final": 0.0,
+           "step": -1, "victim_queries": 0, "select_by": select_by}
+
+    victim_name = victim_name or fr_ensemble[0]["name"]
+    victim = next(fr for fr in fr_ensemble if fr["name"] == victim_name)
+    members = [fr for fr in fr_ensemble if fr["name"] != victim_name]
+    if select_by not in ("victim", "surrogate"):
+        raise ValueError(f"select_by must be 'victim' or 'surrogate', got {select_by!r}")
+    if select_by == "surrogate" and not members:
+        raise ValueError("surrogate-only selection needs at least one member model besides the victim")
+    victim_queries = 0
 
     def _step_num(p):
         m = re.search(r'step_(\d+)\.png', os.path.basename(p))
         return int(m.group(1)) if m else -1
 
     step_image_paths_all = sorted(glob.glob(os.path.join(pair_dir, 'step_*.png')), key=_step_num)
-    if not step_image_paths_all: return {"status": "Error", "cos_tgt_final": {}, "psnr_final": 0.0, "ssim_final": 0.0}
+    if not step_image_paths_all: return err
 
     filtered = [p for p in step_image_paths_all if
                 _step_num(p) >= cfg.min_eval_step and (cfg.eval_stride <= 1 or _step_num(p) % cfg.eval_stride == 0)]
@@ -489,15 +549,23 @@ def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDCo
 
     aligned_batch = torch.cat(aligned_t_list, dim=0).to(cfg.device)
 
-    cos_pre_all = {}
-    with torch.autocast(device_type='cuda' if cfg.device.type == 'cuda' else 'cpu'):
-        for fr in fr_ensemble:
-            emb = F.normalize(fr["model"](prep_fr(aligned_batch.to(torch.float32), fr["size"])), p=2, dim=1)
-            cos_pre_all[fr["name"]] = (emb * e_tgt[fr["name"]].expand(emb.shape[0], -1)).sum(dim=1).detach()
+    def _cos(models, batch):
+        out = {}
+        with torch.autocast(device_type='cuda' if cfg.device.type == 'cuda' else 'cpu'):
+            for fr in models:
+                emb = F.normalize(fr["model"](prep_fr(batch.to(torch.float32), fr["size"])), p=2, dim=1)
+                out[fr["name"]] = (emb * e_tgt[fr["name"]].expand(emb.shape[0], -1)).sum(dim=1).detach()
+        return out
 
-    eval_name = fr_ensemble[0]["name"]
+    # ---- Stage 1: rank all saved steps (before blending) ----
+    rank_models = [victim] if select_by == "victim" else members
+    cos_pre_all = _cos(rank_models, aligned_batch)
+    if select_by == "victim":
+        victim_queries += aligned_batch.shape[0]
+    pre_score = torch.stack([cos_pre_all[fr["name"]] for fr in rank_models], dim=0).mean(dim=0)
+
     K = min(topk_blend, aligned_batch.shape[0])
-    topk_idx = torch.topk(cos_pre_all[eval_name], K, largest=True).indices.tolist()
+    topk_idx = torch.topk(pre_score, K, largest=True).indices.tolist()
 
     _, M_src = processor.align_face(original_src_path)
 
@@ -508,45 +576,82 @@ def reevaluate_one_pair_ensemble(pair_info, fr_ensemble, fa_model, cfg: AdvTGDCo
         blended_tensor_cpu_list.append(processor.tfm(blended_pil).unsqueeze(0))
         blended_meta.append({"step": aligned_meta_steps[batch_i], "path": filtered[batch_i]})
 
-    if not blended_tensor_cpu_list: return {"status": "Error", "cos_tgt_final": {}, "psnr_final": 0.0,
-                                            "ssim_final": 0.0}
+    if not blended_tensor_cpu_list: return err
 
     blended_batch = torch.cat(blended_tensor_cpu_list, dim=0).to(cfg.device)
-    cos_post_all = {}
-    with torch.autocast(device_type='cuda' if cfg.device.type == 'cuda' else 'cpu'):
-        for fr in fr_ensemble:
-            emb = F.normalize(fr["model"](prep_fr(blended_batch.to(torch.float32), fr["size"])), p=2, dim=1)
-            cos_post_all[fr["name"]] = (emb * e_tgt[fr["name"]].expand(emb.shape[0], -1)).sum(dim=1).detach()
+    post_models = fr_ensemble if select_by == "victim" else members
+    cos_post_all = _cos(post_models, blended_batch)
+    if select_by == "victim":
+        victim_queries += blended_batch.shape[0]
 
-    tau = THRESHOLDS[eval_name][2]
-    candidates = [{"step": blended_meta[i]["step"], "path": blended_meta[i]["path"],
+    candidates = [{"idx": i, "step": blended_meta[i]["step"], "path": blended_meta[i]["path"],
                    "cos_per_fr": {n: float(cos_post_all[n][i].item()) for n in cos_post_all},
                    "psnr": psnr(blended_batch[i:i + 1], src_tensor).item(),
                    "ssim": ssim_approx(blended_batch[i:i + 1], src_tensor).item()} for i in range(len(blended_meta))]
 
-    passers = [c for c in candidates if c["cos_per_fr"].get(eval_name, -1.0) >= tau]
-    best = max(passers, key=lambda r: (r["psnr"], r["cos_per_fr"].get(eval_name, -1.0))) if passers else max(candidates,
-                                                                                                             key=lambda
-                                                                                                                 r: (r[
-                                                                                                                         "cos_per_fr"].get(
-                                                                                                                 eval_name,
-                                                                                                                 -1.0),
-                                                                                                                     r[
-                                                                                                                         "psnr"]))
+    if select_by == "victim":
+        tau = THRESHOLDS[victim_name][2]
+        passers = [c for c in candidates if c["cos_per_fr"].get(victim_name, -1.0) >= tau]
+        best = max(passers, key=lambda r: (r["psnr"], r["cos_per_fr"].get(victim_name, -1.0))) if passers else max(
+            candidates, key=lambda r: (r["cos_per_fr"].get(victim_name, -1.0), r["psnr"]))
+    else:
+        def _member_mean(c): return sum(c["cos_per_fr"][m["name"]] for m in members) / len(members)
+
+        def _all_members_pass(c): return all(c["cos_per_fr"][m["name"]] >= THRESHOLDS[m["name"]][2] for m in members)
+
+        passers = [c for c in candidates if _all_members_pass(c)]
+        best = max(passers, key=lambda r: (r["psnr"], _member_mean(r))) if passers else max(
+            candidates, key=lambda r: (_member_mean(r), r["psnr"]))
+        # Single victim query: only to report the score of the final image.
+        v = _cos([victim], blended_batch[best["idx"]:best["idx"] + 1])
+        best["cos_per_fr"][victim_name] = float(v[victim_name][0].item())
+        victim_queries += 1
 
     shutil.copy2(best["path"], os.path.join(pair_dir, "final_best_REEVALUATED.png"))
     final_blended_pil = processor.blend_image(best["path"], original_src_path, M_src)
     if final_blended_pil: final_blended_pil.save(os.path.join(pair_dir, "final_best_blended_REEVALUATED.png"))
 
     return {"cos_tgt_final": best["cos_per_fr"], "psnr_final": best["psnr"], "ssim_final": best["ssim"],
-            "status": "Success"}
+            "status": "Success", "step": best["step"], "victim_queries": victim_queries, "select_by": select_by}
 
 
 # ---------------- Pipeline Execution ----------------
-def run_adv_tgd(run_ablation=False):
+def run_adv_tgd(run_ablation=False, train_frs=None, victim=None, manifest="pairs_manifest_updated.json",
+                tag="", select_by="victim", max_pairs=None, cfg_overrides=None):
     print(f"\n[INFO] Starting Adv-TGD Pipeline (Ablation Mode: {run_ablation})...")
     RUN_ID = "ccs_eval"
     base_cfg = AdvTGDConfig()
+
+    # --set KEY=VALUE overrides for bool/int/float/str config fields (e.g. the memory flags).
+    for kv in cfg_overrides or []:
+        key, _, val = kv.partition("=")
+        if not hasattr(base_cfg, key):
+            raise ValueError(f"--set: unknown config field '{key}'")
+        cur = getattr(base_cfg, key)
+        if isinstance(cur, bool):
+            if val.lower() not in ("true", "false", "1", "0"):
+                raise ValueError(f"--set {key}: expected true/false, got '{val}'")
+            val = val.lower() in ("true", "1")
+        elif isinstance(cur, (int, float, str)):
+            val = type(cur)(val)
+        else:
+            raise ValueError(f"--set supports bool/int/float/str fields only, not '{key}'")
+        setattr(base_cfg, key, val)
+        print(f"[INFO] Config override: {key} = {val!r}")
+
+    # Optional command-line overrides. Defaults keep the config.py behaviour.
+    if train_frs:
+        base_cfg.train_ensemble_frs = tuple(train_frs)
+        base_cfg.ensemble_sample_k = len(train_frs)          # use every member each step
+    if victim:
+        base_cfg.eval_frs = (victim,)
+    victim_name = base_cfg.eval_frs[0]
+    if victim_name in base_cfg.train_ensemble_frs:
+        raise ValueError(f"Victim {victim_name} must not be in the training ensemble "
+                         f"{base_cfg.train_ensemble_frs} (that would be a white-box attack).")
+    print(f"[INFO] Surrogate members: {base_cfg.train_ensemble_frs} | victim: {victim_name} | "
+          f"step selection: {select_by}")
+    tag_sfx = f"_{tag}" if tag else ""
 
     experiments = [
         {"name": "SGSM_Proposed", "changes": {}},
@@ -570,8 +675,21 @@ def run_adv_tgd(run_ablation=False):
         base_cfg.device).eval().requires_grad_(False)
     vae = AutoencoderKL.from_pretrained(base_cfg.model_id, subfolder="vae").to(base_cfg.device).eval().requires_grad_(
         False)
-    unet_base = UNet2DConditionModel.from_pretrained(base_cfg.model_id, subfolder="unet").to(
-        base_cfg.device).eval().requires_grad_(False)
+    if base_cfg.vae_grad_ckpt:
+        # diffusers 0.31 Decoder checkpoints only when self.training is True, so eval mode would make
+        # enable_gradient_checkpointing() a no-op. Train mode changes only Dropout/BatchNorm; refuse if the
+        # decoder has any, so the decoded image stays identical.
+        active = [n for n, m in vae.decoder.named_modules()
+                  if (isinstance(m, torch.nn.Dropout) and m.p > 0) or isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
+        if active:
+            raise RuntimeError(f"vae_grad_ckpt: decoder has train-mode-dependent modules: {active[:5]}")
+        vae.enable_gradient_checkpointing()
+        vae.decoder.train()
+        print(f"[INFO] VAE decoder checkpointing: training={vae.decoder.training} "
+              f"gradient_checkpointing={vae.decoder.gradient_checkpointing}")
+    unet_base = UNet2DConditionModel.from_pretrained(base_cfg.model_id, subfolder="unet").eval().requires_grad_(False)
+    if not base_cfg.unet_base_on_cpu:
+        unet_base = unet_base.to(base_cfg.device)
     noise_scheduler = DDPMScheduler.from_pretrained(base_cfg.model_id, subfolder="scheduler")
     alphas_cumprod = noise_scheduler.alphas_cumprod.to(base_cfg.device)
 
@@ -582,12 +700,18 @@ def run_adv_tgd(run_ablation=False):
                        "size": fr_size_from_name(n),
                        "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)} for n in
                       base_cfg.train_ensemble_frs]
-    EVAL_ENSEMBLE = [{"name": n, "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
-                      "size": fr_size_from_name(n), "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)}
-                     for n in base_cfg.eval_frs]
+    # The victim model(s) used for evaluating the Adv-TGD attack.
+    VICTIMS = [{"name": n,
+                "model": get_fr_model(n, device=base_cfg.device).eval().requires_grad_(False),
+                "size": fr_size_from_name(n),
+                "tau": get_hinge_threshold(n, THRESHOLDS, base_cfg.hinge_far_level)}
+               for n in base_cfg.eval_frs]
+    # Evaluation list: victim FIRST, then the surrogate members (so their cosines are logged beside it).
+    EVAL_ENSEMBLE = VICTIMS + [fr for fr in TRAIN_ENSEMBLE if fr["name"] not in {v["name"] for v in VICTIMS}]
+    all_names = [fr["name"] for fr in EVAL_ENSEMBLE]
 
     print("[INFO] Building dataset pairs...")
-    manifest_path = "pairs_manifest_updated.json"
+    manifest_path = manifest
     subset_specs = []
 
     if os.path.exists(manifest_path):
@@ -605,6 +729,8 @@ def run_adv_tgd(run_ablation=False):
             }
             if spec["src_path"] and spec["tgt_path"]:
                 subset_specs.append(spec)
+    elif manifest_path != "pairs_manifest_updated.json":
+        raise FileNotFoundError(f"Manifest not found: {manifest_path}")
     else:
         print("[INFO] Manifest not found. Falling back to standard directory reading...")
         base_img_dir = "celeba-hq_sample"
@@ -637,51 +763,84 @@ def run_adv_tgd(run_ablation=False):
                 "heatmap_path": None
             })
 
+    if max_pairs:
+        subset_specs = subset_specs[:max_pairs]
     print(f"[INFO] Loaded {len(subset_specs)} pairs for evaluation.")
 
     import pandas as pd
+    import time
     results_table = []
+    per_pair_path = f"per_pair{tag_sfx}_{RUN_ID}.csv"
+    per_pair_rows = []
 
     for exp in experiments:
         print(f"\n>>> Running Setup: {exp['name']} <<<")
         cfg = copy.deepcopy(base_cfg)
         for param, val in exp["changes"].items(): setattr(cfg, param, val)
 
-        exp_dir = os.path.join(f"results_{RUN_ID}", f"run_{exp['name']}")
+        exp_dir = os.path.join(f"results_{RUN_ID}{tag_sfx}", f"run_{exp['name']}")
         ensure_dir(exp_dir)
 
-        current_pair_log = []
+        rows = []
         for spec in subset_specs:
+            t0 = time.perf_counter()
             train_one_pair(spec, exp_dir, TRAIN_ENSEMBLE, tokenizer, text_encoder, vae, unet_base, noise_scheduler,
                            alphas_cumprod, fa_model, cfg)
-            current_pair_log.append({"out_dir": os.path.join(exp_dir, spec['out_id']), "src_path": spec["src_path"],
-                                     "tgt_path": spec["tgt_path"]})
+            train_s = time.perf_counter() - t0
+            pair_info = {"out_dir": os.path.join(exp_dir, spec['out_id']), "src_path": spec["src_path"],
+                         "tgt_path": spec["tgt_path"]}
+            # Evaluate right after training so partial results survive a job time-out.
+            res = reevaluate_one_pair_ensemble(pair_info, EVAL_ENSEMBLE, fa_model, cfg,
+                                               victim_name=victim_name, select_by=select_by)
+            row = {"tag": tag, "method": exp["name"], "pair_id": spec["out_id"], "status": res["status"],
+                   "select_by": select_by, "step": res.get("step", -1), "victim": victim_name,
+                   "victim_queries": res.get("victim_queries", 0), "train_seconds": round(train_s, 1),
+                   "psnr": res["psnr_final"], "ssim": res["ssim_final"]}
+            for n in all_names:
+                c = res["cos_tgt_final"].get(n, float("nan"))
+                row[f"cos_{n}"] = c
+                row[f"pass_{n}"] = int(c > THRESHOLDS[n][1]) if c == c else 0
+            rows.append(row)
+            per_pair_rows.append(row)
+            pd.DataFrame(per_pair_rows).to_csv(per_pair_path, index=False)
 
-        metric_sums = {"psnr": 0, "ssim": 0, "cos": 0, "asr_count": 0}
-        eval_fr_name, tau_asr = EVAL_ENSEMBLE[0]["name"], THRESHOLDS[EVAL_ENSEMBLE[0]["name"]][1]
-
-        for pair_info in current_pair_log:
-            res = reevaluate_one_pair_ensemble(pair_info, EVAL_ENSEMBLE, fa_model, cfg)
-            metric_sums["psnr"] += res["psnr_final"]
-            metric_sums["ssim"] += res["ssim_final"]
-            cos_val = res["cos_tgt_final"].get(eval_fr_name, 0.0)
-            metric_sums["cos"] += cos_val
-            if cos_val > tau_asr: metric_sums["asr_count"] += 1
-
-        n = max(1, len(current_pair_log))
-        results_table.append(
-            {"Method": exp["name"], "ASR%": (metric_sums["asr_count"] / n) * 100, "Mean_Cos": metric_sums["cos"] / n,
-             "PSNR": metric_sums["psnr"] / n, "SSIM": metric_sums["ssim"] / n})
+        ok = [r for r in rows if r["status"] == "Success"]
+        n = max(1, len(rows))
+        summary = {"Method": exp["name"], "Subset": "+".join(base_cfg.train_ensemble_frs), "Victim": victim_name,
+                   "Select": select_by, "N_total": len(rows), "N_ok": len(ok),
+                   "ASR%": sum(r[f"pass_{victim_name}"] for r in rows) / n * 100,
+                   "Mean_Cos": sum(r[f"cos_{victim_name}"] for r in ok) / max(1, len(ok)),
+                   "PSNR": sum(r["psnr"] for r in rows) / n, "SSIM": sum(r["ssim"] for r in rows) / n,
+                   "Mean_VictimQueries": sum(r["victim_queries"] for r in rows) / n}
+        for nm in all_names:
+            summary[f"Cos_{nm}"] = sum(r[f"cos_{nm}"] for r in ok) / max(1, len(ok))
+            summary[f"ASR_{nm}%"] = sum(r[f"pass_{nm}"] for r in rows) / n * 100
+        results_table.append(summary)
 
     df = pd.DataFrame(results_table)
     print("\n=== FINAL RESULTS TABLE ===")
-    print(df)
-    df.to_csv(f"adv_tgd_{'ablation' if run_ablation else 'main'}_{RUN_ID}.csv", index=False)
+    print(df.to_string())
+    df.to_csv(f"adv_tgd_{'ablation' if run_ablation else 'main'}{tag_sfx}_{RUN_ID}.csv", index=False)
+    print(f"[INFO] Per-pair results: {per_pair_path}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the Adv-TGD Adversarial Face Generation Framework.")
     parser.add_argument("--ablation", action="store_true",
                         help="Run the full ablation study instead of just the main method.")
+    parser.add_argument("--train-frs", nargs="+", default=None,
+                        choices=["IRSE50", "MobileFace", "IR152", "FaceNet"],
+                        help="Surrogate ensemble members (default: config.py train_ensemble_frs).")
+    parser.add_argument("--victim", default=None, choices=["IRSE50", "MobileFace", "IR152", "FaceNet"],
+                        help="Victim model (default: config.py eval_frs[0]).")
+    parser.add_argument("--manifest", default="pairs_manifest_updated.json", help="Pairs manifest JSON.")
+    parser.add_argument("--tag", default="", help="Label appended to output folder and CSV names.")
+    parser.add_argument("--select-by", default="victim", choices=["victim", "surrogate"],
+                        help="Step selection: 'victim' (default) or 'surrogate' (victim queried once per pair).")
+    parser.add_argument("--max-pairs", type=int, default=None, help="Only use the first N pairs.")
+    parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE",
+                        help="Override AdvTGDConfig fields, e.g. --set reuse_rec_for_vis=true unet_base_on_cpu=true")
     args = parser.parse_args()
-    run_adv_tgd(run_ablation=args.ablation)
+    run_adv_tgd(run_ablation=args.ablation, train_frs=args.train_frs, victim=args.victim,
+                manifest=args.manifest, tag=args.tag, select_by=args.select_by, max_pairs=args.max_pairs,
+                cfg_overrides=args.set)

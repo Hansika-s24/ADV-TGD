@@ -1,0 +1,184 @@
+{
+ "pairs": [
+  {
+   "pair_id": "5896__to__21163",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/5896.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/21163.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "19148__to__19321",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/19148.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/19321.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "28688__to__26732",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/28688.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/26732.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "20536__to__20034",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/20536.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/20034.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "5252__to__16865",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/5252.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/16865.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "19568__to__21163",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/19568.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/21163.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "14372__to__19321",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/14372.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/19321.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "3806__to__26732",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/3806.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/26732.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "18580__to__20034",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/18580.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/20034.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "26628__to__16865",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/26628.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/16865.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "6515__to__21163",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/6515.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/21163.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "21696__to__19321",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/21696.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/19321.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "16535__to__26732",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/16535.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/26732.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "2140__to__20034",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/2140.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/20034.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "20556__to__16865",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/20556.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/16865.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "16577__to__21163",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/16577.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/21163.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "27642__to__19321",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/27642.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/19321.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "6093__to__26732",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/6093.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/26732.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "18536__to__20034",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/18536.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/20034.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "12171__to__16865",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/12171.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/16865.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "12922__to__21163",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/12922.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/21163.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "10225__to__19321",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/10225.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/19321.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "6574__to__26732",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/6574.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/26732.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "26734__to__20034",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/26734.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/20034.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "706__to__16865",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/706.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/16865.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "3696__to__21163",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/3696.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/21163.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "17612__to__19321",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/17612.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/19321.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "29432__to__26732",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/29432.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/26732.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "19383__to__20034",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/19383.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/20034.jpg",
+   "text": "portrait photo"
+  },
+  {
+   "pair_id": "1767__to__16865",
+   "src_path": "data/CelebAMask-HQ/CelebA-HQ-img/1767.jpg",
+   "tgt_path": "data/CelebAMask-HQ/CelebA-HQ-img/16865.jpg",
+   "text": "portrait photo"
+  }
+ ]
+}
